@@ -119,7 +119,8 @@ with f2:
     var = st.selectbox("표시 변수", ["지하수위", "기준 대비 수위 변화", "낙동강 유출량", "증발산량"])
 mask = (dates >= pd.Timestamp(rng[0] + "-01")) & (dates <= pd.Timestamp(rng[1] + "-01"))
 
-tab1, tab2, tab3, tab4 = st.tabs(["대시보드", "시나리오 비교", "모델 검증", "모델 정보"])
+tab1, tab2, tab_rain, tab3, tab4 = st.tabs(["대시보드", "시나리오 비교", "강우-지하수위 관계",
+                                            "모델 검증", "모델 정보"])
 
 # ================================================================== 대시보드
 with tab1:
@@ -349,3 +350,93 @@ with tab4:
 - 관측정 제원·수리상수: GIMS 국가관리측정망 제원
 - 칠곡보 관리수위 EL. 25.5 m
 """)
+
+# ================================================================== 강우-지하수위 관계 (관측 자료)
+@st.cache_data(show_spinner=False)
+def rain_gw_obs() -> pd.DataFrame:
+    rain = pd.read_csv(BASE / "data" / "rain_kma_gumi279_monthly_2021_2025.csv")
+    obs = pd.read_csv(BASE / "data" / "gw_82045_monthly_2021_2024.csv")
+    d = rain.merge(obs, on="month")
+    d["date"] = pd.to_datetime(d["month"] + "-01")
+    d["year"] = d["date"].dt.year
+    d["mon"] = d["date"].dt.month
+    d["dh"] = d["elev_mean_m"].diff()
+    d["season"] = d["mon"].map(lambda m: "우기(7~9월)" if m in (7, 8, 9)
+                               else ("갈수기(12~5월)" if m in (12, 1, 2, 3, 4, 5) else "전환기(6·10·11월)"))
+    return d
+
+
+with tab_rain:
+    ro = rain_gw_obs()
+    st.subheader("관측 자료로 본 강우량과 지하수위 (모델 계산 아님)")
+    st.caption("국가지하수관측망 칠곡왜관(충적, 82045) 월평균 수위 · 기상청 구미(279) 월강수량 · 2021–2024")
+    yrs = st.multiselect("연도 선택", sorted(ro["year"].unique()), default=sorted(ro["year"].unique()))
+    rs = ro[ro["year"].isin(yrs)]
+    if rs.empty:
+        st.info("연도를 하나 이상 선택하세요.")
+    else:
+        v = rs.dropna(subset=["dh"])
+        slope, icpt = np.polyfit(v["precip_mm"], v["dh"], 1) if len(v) > 2 else (np.nan, np.nan)
+        rr = float(np.corrcoef(v["precip_mm"], v["dh"])[0, 1]) if len(v) > 2 else np.nan
+        mon_avg = rs.groupby("mon").agg(p=("precip_mm", "mean"), h=("elev_mean_m", "mean"),
+                                        dh=("dh", "mean"))
+        k_ = st.columns(4)
+        k_[0].metric("월강수량–수위 변화 상관계수", f"{rr:.2f}")
+        k_[1].metric("강우 100 mm당 수위 변화", f"{slope*100:+.2f} m")
+        k_[2].metric("수위가 오르는 월강수량", f"약 {-icpt/slope:.0f} mm 이상" if slope > 0 else "-")
+        k_[3].metric("가장 낮은 달 / 높은 달", f"{int(mon_avg['h'].idxmin())}월 / {int(mon_avg['h'].idxmax())}월")
+
+        # ① 월별 시계열: 강수(위) + 지하수위(아래), 축을 나눠 그림
+        mf = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.35, 0.65],
+                           vertical_spacing=0.06)
+        mf.add_bar(x=rs["date"], y=rs["precip_mm"], name="월강수량", marker_color="#9cc3ee", row=1, col=1)
+        mf.add_scatter(x=rs["date"], y=rs["elev_max_m"], line=dict(width=0), showlegend=False,
+                       hoverinfo="skip", row=2, col=1)
+        mf.add_scatter(x=rs["date"], y=rs["elev_min_m"], fill="tonexty", fillcolor="rgba(235,104,52,0.15)",
+                       line=dict(width=0), name="월 최저~최고 수위", row=2, col=1)
+        mf.add_scatter(x=rs["date"], y=rs["elev_mean_m"], mode="lines+markers", name="월평균 지하수위",
+                       line=dict(color=C_SCEN, width=2), marker=dict(size=6), row=2, col=1)
+        mf.update_yaxes(title_text="강수 (mm)", row=1, col=1)
+        mf.update_yaxes(title_text="지하수위 (EL. m)", row=2, col=1)
+        mf.update_xaxes(tickformat="%Y-%m")
+        st.markdown("**① 월별 강수량과 지하수위**")
+        st.plotly_chart(style(mf, 480), width="stretch")
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**② 달마다 평균 수위 변화 (선택 연도 평균)**")
+            bf = go.Figure(go.Bar(x=[f"{m}월" for m in mon_avg.index], y=mon_avg["dh"],
+                                  marker_color=[C_BASE if x > 0 else C_SCEN for x in mon_avg["dh"].fillna(0)],
+                                  text=[f"{x:+.2f}" for x in mon_avg["dh"].fillna(0)], textposition="outside",
+                                  hovertemplate="%{x}<br>평균 수위 변화 %{y:+.2f} m<extra></extra>"))
+            bf.update_yaxes(title="전월 대비 수위 변화 (m)", zeroline=True, zerolinecolor="#999")
+            bf.update_layout(hovermode="closest")
+            st.plotly_chart(style(bf, 380), width="stretch")
+            st.caption("파랑 = 수위 상승, 주황 = 수위 하강")
+        with c2:
+            st.markdown("**③ 월강수량과 수위 변화량의 관계**")
+            sf = go.Figure()
+            for sname, col in [("우기(7~9월)", C_BASE), ("전환기(6·10·11월)", "#8a93a3"),
+                               ("갈수기(12~5월)", C_SCEN)]:
+                vv = v[v["season"] == sname]
+                sf.add_scatter(x=vv["precip_mm"], y=vv["dh"], mode="markers", name=sname,
+                               marker=dict(color=col, size=9, line=dict(color="white", width=1)),
+                               text=vv["month"],
+                               hovertemplate="%{text}<br>강수 %{x:.0f} mm<br>수위 변화 %{y:+.2f} m<extra></extra>")
+            xs = np.linspace(0, float(v["precip_mm"].max()), 20)
+            sf.add_scatter(x=xs, y=slope * xs + icpt, mode="lines", name="추세선",
+                           line=dict(color=C_OBS, dash="dash", width=1.5), hoverinfo="skip")
+            sf.add_hline(y=0, line_color="#999", line_width=1)
+            sf.update_xaxes(title="월강수량 (mm)")
+            sf.update_yaxes(title="수위 변화량 (m, 전월 대비)")
+            sf.update_layout(hovermode="closest")
+            st.plotly_chart(style(sf, 380), width="stretch")
+
+        st.markdown("**④ 1~12월 평균표**")
+        tb = mon_avg.reset_index()
+        tb["mon"] = tb["mon"].map(lambda m: f"{m}월")
+        tb.columns = ["월", "평균 강수량 (mm)", "평균 지하수위 (EL. m)", "평균 수위 변화 (m)"]
+        st.dataframe(tb.round({"평균 강수량 (mm)": 0, "평균 지하수위 (EL. m)": 2, "평균 수위 변화 (m)": 2}),
+                     width="stretch", hide_index=True, height=460)
+        st.caption("비가 적은 1–6월에는 수위가 내려가 6월에 가장 낮고, 장마·태풍이 오는 7–9월에 올라 "
+                   "9월에 가장 높다(2021–2024 기준). 5–6월은 증발산과 영농기 양수가 겹쳐 비가 와도 내려간다.")
